@@ -411,7 +411,7 @@ php bin/neo cache:clear
 php bin/neo cc --env=prod -v
 ```
 
-`cache:clear` (alias `cc`) removes every file of `var/cache/` (routes, Twig templates, discoveries...) except `.gitkeep`, and resets OPcache. `-v` lists the removed files. Run it on every deployment in production.
+`cache:clear` (alias `cc`) removes every file of `var/cache/` (routes, container build plans, Twig templates, discoveries...) except `.gitkeep`, and resets OPcache. `-v` lists the removed files. Run it on every deployment in production.
 
 ## Fatal errors
 
@@ -437,6 +437,7 @@ The state is available in PHP with `NeoPHP\Component\Kernel\Maintenance\Maintena
 
 ## Changelog
 
+- v2.15.0 — `createContainer()` gives the container a build plans cache (`var/cache/container/plans.<env>.php`, see the Container documentation).
 - v2.13.0 — Fatal errors logged and answered with the error page by `run()`; maintenance mode (`down`, `up`, `Maintenance\MaintenanceMode`, `Helper/Event/MaintenanceListener`).
 - v2.8.0 — `Helper/Doctor/PhpCheck` and `Helper/Doctor/ApplicationCheck`: PHP and application checks of `neo doctor` (see the Doctor documentation).
 - v2.2.0 — `framework.app.timezone` (`APP_TIMEZONE`) sets the default PHP timezone when the kernel boots.

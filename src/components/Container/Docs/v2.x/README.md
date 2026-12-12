@@ -11,6 +11,7 @@ It autowires constructors, shares services by default, reads the `#[Autowire]` a
 - [#[Inject]](#inject)
 - [services.yaml](#servicesyaml)
 - [Container API](#container-api)
+- [Build plans cache](#build-plans-cache)
 - [Providers](#providers)
 - [Controller trait](#controller-trait)
 - [Exceptions](#exceptions)
@@ -209,6 +210,18 @@ $report = $container->make(Report::class, ['title' => 'Monthly']);
 $total = $container->call([$calculator, 'total'], ['year' => 2026]);
 ```
 
+## Build plans cache
+
+The container reads each class with the reflection API only once: its build plan (constructor parameters, `#[Autowire]` attributes, `#[Inject]` properties of the class and of its parents, `#[Autowire(shared: ...)]` on the class) is kept in memory and used by `get()`, `make()`, `has()`, `instantiate()` and `inject()`.
+
+The kernel also stores the plans in `var/cache/container/plans.<env>.php`, so the next requests do not read the classes again:
+
+- In debug, a plan is rebuilt when the file of its class, of a parent class or of a trait changes.
+- In production, run `php bin/neo cache:clear` on every deployment.
+- The file is written at the end of the request, only when a new plan was built; a cache that cannot be written never breaks the response.
+- A default value that is an object (`new Foo()` in a signature) is still created at each call, and a plan holding a value that cannot be exported is kept in memory only.
+- `call()` and `resolveArguments()` still read the callable with the reflection API: only the classes are cached.
+
 ## Providers
 
 Each feature registers its services with a provider implementing `ProviderInterface` (`register()` then `boot()`). `AbstractProvider` gives an empty `boot()`.
@@ -247,6 +260,7 @@ class ClockProvider extends AbstractProvider
 
 ## Changelog
 
+- v2.15.0 — Build plans of the classes kept in memory and cached between the requests in `var/cache/container/plans.<env>.php` (constructor parameters, `#[Autowire]`, `#[Inject]` properties, sharing): the services are built about twice as fast; `has()` no longer creates a `ReflectionClass` at each call.
 - v2.0.1 — Bugfix: `make()` builds a new instance when the id is bound to another id (it returned the shared instance); a circular alias is refused by `alias()` instead of failing at the next `get()`.
 - v2.0.0 — `ContainerManager` is the `final` entry point of the module, declared with `#[Component]`; `ContainerManagerInterface` replaces `Contract\ContainerInterface`; `Contract\AbstractContainer` is merged into the manager; the internal classes are marked `@internal`.
 - v1.14.0 — `getDefinitions()` and `getAliases()` on the container.
