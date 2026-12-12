@@ -260,7 +260,7 @@ class ClockProvider extends AbstractProvider
 
 ## Changelog
 
-- v2.15.0 — Build plans of the classes kept in memory and cached between the requests in `var/cache/container/plans.<env>.php` (constructor parameters, `#[Autowire]`, `#[Inject]` properties, sharing): the services are built about twice as fast; `has()` no longer creates a `ReflectionClass` at each call.
+- v2.14.1 — Build plans of the classes kept in memory and cached between the requests in `var/cache/container/plans.<env>.php` (constructor parameters, `#[Autowire]`, `#[Inject]` properties, sharing): the services are built about twice as fast; `has()` no longer creates a `ReflectionClass` at each call.
 - v2.0.1 — Bugfix: `make()` builds a new instance when the id is bound to another id (it returned the shared instance); a circular alias is refused by `alias()` instead of failing at the next `get()`.
 - v2.0.0 — `ContainerManager` is the `final` entry point of the module, declared with `#[Component]`; `ContainerManagerInterface` replaces `Contract\ContainerInterface`; `Contract\AbstractContainer` is merged into the manager; the internal classes are marked `@internal`.
 - v1.14.0 — `getDefinitions()` and `getAliases()` on the container.
