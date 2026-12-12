@@ -7,6 +7,7 @@ namespace NeoPHP\Component\Container;
 use Closure;
 use NeoPHP\Component\Container\Attribute\Autowire;
 use NeoPHP\Component\Container\Attribute\Inject;
+use NeoPHP\Component\Container\Cache\BuildPlanCache;
 use NeoPHP\Component\Container\Exception\ContainerException;
 use NeoPHP\Component\Container\Exception\NotFoundException;
 use NeoPHP\Component\Container\Provider\ContainerProvider;
@@ -20,6 +21,7 @@ use ReflectionNamedType;
 use ReflectionParameter;
 use ReflectionProperty;
 use stdClass;
+use UnitEnum;
 
 #[Component(provider: ContainerProvider::class)]
 final class ContainerManager implements ContainerManagerInterface
@@ -36,10 +38,24 @@ final class ContainerManager implements ContainerManagerInterface
 
     private array $building = [];
 
+    private array $plans = [];
+
+    private ?BuildPlanCache $planCache = null;
+
     public function __construct()
     {
         $this->instance(self::class, $this);
         $this->alias(ContainerManagerInterface::class, self::class);
+    }
+
+    /**
+     * @internal
+     */
+    public function setPlanCache(?BuildPlanCache $planCache): static
+    {
+        $this->planCache = $planCache;
+
+        return $this;
     }
 
     public function bind(string $id, mixed $concrete = null, bool $shared = false): static
@@ -144,7 +160,7 @@ final class ContainerManager implements ContainerManagerInterface
 
         $id = $this->resolveAlias($id);
 
-        return class_exists($id) && (new ReflectionClass($id))->isInstantiable();
+        return class_exists($id) && $this->plan($id)['instantiable'];
     }
 
     public function get(string $id): mixed
@@ -164,25 +180,10 @@ final class ContainerManager implements ContainerManagerInterface
 
     public function inject(object $object): object
     {
-        $class = new ReflectionClass($object);
-
-        do {
-            foreach ($class->getProperties() as $property) {
-                if ($property->getDeclaringClass()->getName() !== $class->getName()) {
-                    continue;
-                }
-
-                $attributes = $property->getAttributes(Inject::class);
-
-                if ($attributes !== []) {
-                    /** @var Inject $instance */
-                    $instance = $attributes[0]->newInstance();
-                    $property->setValue($object, $this->injectedValue($instance, $property));
-                }
-            }
-
-            $class = $class->getParentClass();
-        } while ($class !== false);
+        foreach ($this->plan($object::class)['injections'] as $injection) {
+            $property = new ReflectionProperty($injection['class'], $injection['property']);
+            $property->setValue($object, $this->injectedValue(new Inject(...$injection['inject']), $injection, $property));
+        }
 
         return $object;
     }
@@ -231,17 +232,27 @@ final class ContainerManager implements ContainerManagerInterface
 
     public function resolveArguments(ReflectionFunctionAbstract $function, array $parameters = []): array
     {
+        return $this->resolvePlannedArguments(
+            array_map($this->describeParameter(...), $function->getParameters()),
+            $parameters,
+            $this->ownerOf($function),
+            $function,
+        );
+    }
+
+    protected function resolvePlannedArguments(array $plan, array $parameters, string $owner, ?ReflectionFunctionAbstract $function = null): array
+    {
         $arguments = [];
 
-        foreach ($function->getParameters() as $position => $parameter) {
-            $name = $parameter->getName();
+        foreach ($plan as $position => $parameter) {
+            $name = $parameter['name'];
 
             if (!array_key_exists($name, $parameters) && array_key_exists($position, $parameters)) {
                 $parameters[$name] = $parameters[$position];
             }
 
             if (array_key_exists($name, $parameters)) {
-                if ($parameter->isVariadic() && is_array($parameters[$name])) {
+                if ($parameter['variadic'] && is_array($parameters[$name])) {
                     array_push($arguments, ...array_values($parameters[$name]));
                     break;
                 }
@@ -250,27 +261,23 @@ final class ContainerManager implements ContainerManagerInterface
                 continue;
             }
 
-            if ($parameter->isVariadic()) {
+            if ($parameter['variadic']) {
                 break;
             }
 
-            $arguments[] = $this->resolveParameter($parameter, $parameters, $function);
+            $arguments[] = $this->resolveParameter($parameter, $parameters, $owner, $function);
         }
 
         return $arguments;
     }
 
-    protected function resolveParameter(ReflectionParameter $parameter, array $parameters, ReflectionFunctionAbstract $function): mixed
+    protected function resolveParameter(array $parameter, array $parameters, string $owner, ?ReflectionFunctionAbstract $function = null): mixed
     {
-        $autowire = $parameter->getAttributes(Autowire::class);
-
-        if ($autowire !== []) {
-            /** @var Autowire $instance */
-            $instance = $autowire[0]->newInstance();
-            return $this->autowiredValue($instance, $parameter->allowsNull(), '$' . $parameter->getName());
+        if ($parameter['autowire'] !== null) {
+            return $this->autowiredValue(new Autowire(...$parameter['autowire']), $parameter['nullable'], '$' . $parameter['name']);
         }
 
-        foreach ($this->classTypesOf($parameter) as $class) {
+        foreach ($parameter['classes'] as $class) {
             if (array_key_exists($class, $parameters)) {
                 return $parameters[$class];
             }
@@ -279,31 +286,115 @@ final class ContainerManager implements ContainerManagerInterface
                 try {
                     return $this->get($class);
                 } catch (NotFoundException $exception) {
-                    if (!$parameter->isOptional() && !$parameter->allowsNull()) {
+                    if (!$parameter['optional'] && !$parameter['nullable']) {
                         throw $exception;
                     }
                 }
             }
         }
 
-        if ($parameter->isDefaultValueAvailable()) {
-            return $parameter->getDefaultValue();
+        if ($parameter['has_default']) {
+            return $parameter['default_object'] ? $this->defaultObject($parameter['name'], $owner, $function) : $parameter['default'];
         }
 
-        if ($parameter->allowsNull() && $parameter->hasType()) {
+        if ($parameter['nullable'] && $parameter['typed']) {
             return null;
         }
 
-        $owner = $function instanceof ReflectionMethod
-            ? $function->getDeclaringClass()->getName() . '::' . $function->getName()
-            : $function->getName();
-
         throw new ContainerException(sprintf(
             'Unable to resolve parameter "$%s" of "%s()"%s.',
-            $parameter->getName(),
+            $parameter['name'],
             $owner,
-            $this->classTypesOf($parameter) === [] ? ': no class type-hint and no default value' : ': no entry found for its type',
+            $parameter['classes'] === [] ? ': no class type-hint and no default value' : ': no entry found for its type',
         ));
+    }
+
+    protected function describeParameter(ReflectionParameter $parameter): array
+    {
+        $autowire = $parameter->getAttributes(Autowire::class);
+        $hasDefault = $parameter->isDefaultValueAvailable();
+        $default = $hasDefault ? $parameter->getDefaultValue() : null;
+        $defaultObject = is_object($default) && !$default instanceof UnitEnum;
+
+        return [
+            'name' => $parameter->getName(),
+            'variadic' => $parameter->isVariadic(),
+            'autowire' => $autowire === [] ? null : $autowire[0]->getArguments(),
+            'classes' => $this->classTypesOf($parameter),
+            'has_default' => $hasDefault,
+            'default' => $defaultObject ? null : $default,
+            'default_object' => $defaultObject,
+            'optional' => $parameter->isOptional(),
+            'nullable' => $parameter->allowsNull(),
+            'typed' => $parameter->hasType(),
+        ];
+    }
+
+    protected function plan(string $class): array
+    {
+        if (isset($this->plans[$class])) {
+            return $this->plans[$class];
+        }
+
+        $plan = $this->planCache?->get($class);
+
+        if ($plan === null) {
+            $plan = $this->createPlan($class);
+
+            if ($plan['cacheable']) {
+                $this->planCache?->set($class, $plan);
+            }
+        }
+
+        return $this->plans[$class] = $plan;
+    }
+
+    protected function createPlan(string $class): array
+    {
+        $reflection = new ReflectionClass($class);
+        $constructor = $reflection->getConstructor();
+        $injections = [];
+        $resources = [];
+
+        for ($current = $reflection; $current !== false; $current = $current->getParentClass()) {
+            foreach ($current->getProperties() as $property) {
+                if ($property->getDeclaringClass()->getName() !== $current->getName()) {
+                    continue;
+                }
+
+                $attributes = $property->getAttributes(Inject::class);
+
+                if ($attributes === []) {
+                    continue;
+                }
+
+                $type = $property->getType();
+                $injections[] = [
+                    'class' => $current->getName(),
+                    'property' => $property->getName(),
+                    'inject' => $attributes[0]->getArguments(),
+                    'type' => $type instanceof ReflectionNamedType && !$type->isBuiltin() ? $type->getName() : null,
+                    'nullable' => $type?->allowsNull() ?? true,
+                ];
+            }
+
+            if ($this->planCache !== null) {
+                $this->addResources($current, $resources);
+            }
+        }
+
+        $autowire = $reflection->getAttributes(Autowire::class);
+        $plan = [
+            'instantiable' => $reflection->isInstantiable(),
+            'constructor' => $constructor === null ? null : array_map($this->describeParameter(...), $constructor->getParameters()),
+            'owner' => $constructor === null ? $class : $this->ownerOf($constructor),
+            'injections' => $injections,
+            'shared' => $autowire === [] ? null : $autowire[0]->newInstance()->shared,
+            'resources' => $resources,
+        ];
+        $plan['cacheable'] = $this->planCache !== null && !$reflection->isAnonymous() && $this->isExportable($plan);
+
+        return $plan;
     }
 
     protected function resolve(string $id, array $parameters, bool $forceNew): mixed
@@ -356,18 +447,18 @@ final class ContainerManager implements ContainerManagerInterface
             ));
         }
 
-        $reflection = new ReflectionClass($concrete);
+        $plan = $this->plan($concrete);
 
-        if (!$reflection->isInstantiable()) {
+        if (!$plan['instantiable']) {
             throw new ContainerException(sprintf('Class "%s" is not instantiable (bind a concrete implementation for "%s").', $concrete, $id));
         }
 
         $this->building[$concrete] = true;
 
         try {
-            $constructor = $reflection->getConstructor();
-
-            $object = $constructor === null ? new $concrete() : $reflection->newInstanceArgs($this->resolveArguments($constructor, $parameters));
+            $object = $plan['constructor'] === null
+                ? new $concrete()
+                : new $concrete(...$this->resolvePlannedArguments($plan['constructor'], $parameters, $plan['owner']));
 
             return $this->inject($object);
         } finally {
@@ -381,35 +472,23 @@ final class ContainerManager implements ContainerManagerInterface
             return false;
         }
 
-        $attributes = (new ReflectionClass($class))->getAttributes(Autowire::class);
-
-        if ($attributes !== []) {
-            $shared = $attributes[0]->newInstance()->shared;
-
-            if ($shared !== null) {
-                return $shared;
-            }
-        }
-
-        return true;
+        return $this->plan($class)['shared'] ?? true;
     }
 
-    protected function injectedValue(Inject $inject, ReflectionProperty $property): mixed
+    protected function injectedValue(Inject $inject, array $injection, ReflectionProperty $property): mixed
     {
-        $label = $property->getDeclaringClass()->getName() . '::$' . $property->getName();
+        $label = $injection['class'] . '::$' . $injection['property'];
 
         if ($inject->service !== null || $inject->config !== null || $inject->env !== null || $inject->param !== null || $inject->value !== null) {
-            return $this->autowiredValue(new Autowire($inject->value, $inject->service, $inject->config, $inject->env, $inject->param), $property->getType()?->allowsNull() ?? true, $label);
+            return $this->autowiredValue(new Autowire($inject->value, $inject->service, $inject->config, $inject->env, $inject->param), $injection['nullable'], $label);
         }
 
-        $type = $property->getType();
-
-        if ($type instanceof ReflectionNamedType && !$type->isBuiltin()) {
-            if ($this->has($type->getName())) {
-                return $this->get($type->getName());
+        if ($injection['type'] !== null) {
+            if ($this->has($injection['type'])) {
+                return $this->get($injection['type']);
             }
 
-            if ($type->allowsNull()) {
+            if ($injection['nullable']) {
                 return null;
             }
         }
@@ -489,6 +568,54 @@ final class ContainerManager implements ContainerManagerInterface
         }
 
         return $id;
+    }
+
+    private function ownerOf(ReflectionFunctionAbstract $function): string
+    {
+        return $function instanceof ReflectionMethod
+            ? $function->getDeclaringClass()->getName() . '::' . $function->getName()
+            : $function->getName();
+    }
+
+    private function defaultObject(string $name, string $owner, ?ReflectionFunctionAbstract $function): mixed
+    {
+        $function ??= new ReflectionMethod(...explode('::', $owner, 2));
+
+        foreach ($function->getParameters() as $parameter) {
+            if ($parameter->getName() === $name) {
+                return $parameter->getDefaultValue();
+            }
+        }
+
+        throw new ContainerException(sprintf('Unable to read the default value of "$%s" of "%s()".', $name, $owner));
+    }
+
+    private function addResources(ReflectionClass $class, array &$resources): void
+    {
+        $file = $class->getFileName();
+
+        if ($file !== false) {
+            $resources[$file] = @filemtime($file);
+        }
+
+        foreach ($class->getTraits() as $trait) {
+            $this->addResources($trait, $resources);
+        }
+    }
+
+    private function isExportable(mixed $value): bool
+    {
+        if (is_array($value)) {
+            foreach ($value as $item) {
+                if (!$this->isExportable($item)) {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        return $value === null || is_scalar($value) || $value instanceof UnitEnum;
     }
 
     private function classTypesOf(ReflectionParameter $parameter): array
