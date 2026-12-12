@@ -7,6 +7,7 @@ namespace NeoPHP\Component\Kernel\Contract;
 use Composer\InstalledVersions;
 use ErrorException;
 use NeoPHP\Component\Config\Provider\ConfigProvider;
+use NeoPHP\Component\Container\Cache\BuildPlanCache;
 use NeoPHP\Component\Container\ContainerManager;
 use NeoPHP\Component\Container\ContainerManagerInterface;
 use NeoPHP\Component\Container\Contract\ProviderInterface;
@@ -400,7 +401,9 @@ abstract class AbstractKernel implements KernelManagerInterface
 
     protected function createContainer(): ContainerManagerInterface
     {
-        return new ContainerManager();
+        $file = $this->getCachePath() . DIRECTORY_SEPARATOR . 'container' . DIRECTORY_SEPARATOR . 'plans.' . $this->environment . '.php';
+
+        return (new ContainerManager())->setPlanCache(new BuildPlanCache($file, $this->debug));
     }
 
     protected function registerErrorHandler(): void
